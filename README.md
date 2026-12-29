@@ -73,7 +73,7 @@ You need Windows 10 or 11 and [Python 3](https://www.python.org/downloads/). Sna
 - **Logs** for programs that run in the background, with a filter.
 - **Limits:** cap a project's CPU, or get a warning when it uses too much memory.
 - **Bring in** a program you had already opened outside Corral.
-- **Crash-safe:** if Corral closes, your projects keep running, and it finds them again.
+- **Nothing left behind:** close Corral and everything it launched closes too, after asking about unsaved work. That also holds if Corral crashes. You can turn this off in the settings.
 
 ## Good to know
 

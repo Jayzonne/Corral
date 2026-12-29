@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import psutil
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 WIN = sys.platform == "win32"
 PORT = int(os.environ.get("CORRAL_PORT", "47812"))
 HERE = Path(__file__).resolve().parent
@@ -49,7 +49,7 @@ GENERIC = {"cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "node.exe", "pytho
 
 
 THEMES = ("system", "light", "dark")
-DEFAULTS = {"language": "auto", "theme": "system", "agents": True}
+DEFAULTS = {"language": "auto", "theme": "system", "agents": True, "close_all": True}
 MANIFEST = "corral.json"
 
 
@@ -102,6 +102,8 @@ if WIN:
     H, D, B = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
     k32.CreateJobObjectW.restype = H
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.OpenJobObjectW.restype = H
+    k32.OpenJobObjectW.argtypes = [D, B, wintypes.LPCWSTR]
     k32.AssignProcessToJobObject.argtypes = [H, H]
     k32.TerminateJobObject.argtypes = [H, wintypes.UINT]
     k32.SetInformationJobObject.argtypes = [H, ctypes.c_int, ctypes.c_void_p, D]
@@ -129,12 +131,17 @@ class CpuRate(ctypes.Structure):
 
 
 class Job:
-    """A group of Windows processes. Closing Corral does NOT kill the group."""
+    """A group of Windows processes.
+
+    Windows does not end it with Corral: shutdown() and the guard do, so that
+    programs get to save first. The guard finds the group by its name.
+    """
 
     limited = False
 
-    def __init__(self):
-        self.handle = k32.CreateJobObjectW(None, None)
+    def __init__(self, name=None, existing=False):
+        self.name = name
+        self.handle = k32.OpenJobObjectW(0x1F001F, False, name) if existing else k32.CreateJobObjectW(None, name)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
 
@@ -477,7 +484,7 @@ class Project:
 
     def ensure_job(self):
         if not self.job:
-            self.job = Job()
+            self.job = Job(f"Local\\Corral-{self.id}-{uuid.uuid4().hex}")
             self.apply_limits()
             self.history.clear()
             self.started = time.time()
@@ -590,7 +597,14 @@ class Project:
 
     def recover(self, saved):
         """After Corral restarts: pick up the programs that are still open."""
-        for pid, (created, app_id) in saved.get("pids", {}).items():
+        try:
+            if saved.get("job"):   # still open thanks to the guard: nothing can be missing
+                self.job = Job(saved["job"], existing=True)
+                self.owner = {int(i): a for i, (_, a) in saved.get("pids", {}).items()}
+                self.apply_limits()
+        except OSError:
+            pass
+        for pid, (created, app_id) in ({} if self.job else saved.get("pids", {})).items():
             pid = int(pid)
             now = ctime(pid)
             if now is None or abs(now - created) > 0.01:
@@ -829,7 +843,7 @@ class Manager:
             for p in list(self.projects.values()):
                 if p.job:
                     pids = {str(i): (t, p.owner.get(i)) for i in p.pids() if (t := ctime(i))}
-                    state[p.id] = {"started": p.started, "pids": pids}
+                    state[p.id] = {"started": p.started, "pids": pids, "job": p.job and p.job.name}
             write_json(DATA / "state.json", state)
 
     def get(self, pid):
@@ -992,11 +1006,37 @@ class Manager:
     def state(self):
         vm = psutil.virtual_memory()
         self.seen = time.time()
-        return {"requests": self.waiting(), "projects": [p.summary() for p in list(self.projects.values())],
+        return {"quitting": self.quitting, "requests": self.waiting(), "projects": [p.summary() for p in list(self.projects.values())],
                 "machine": {"cpu": self.cpu, "mem": vm.total - vm.available, "mem_total": vm.total,
                             "vram_total": self.gpu.total}}
 
     cpu = 0.0
+    quitting = False
+
+    def close_projects(self, give_up):
+        """Ask every project to close. True once they all have, False if the user changed their mind."""
+        for p in list(self.projects.values()):
+            p.stop()
+        while any(p.job or p.task for p in self.projects.values()):
+            if give_up() or any(p.job and not p.closing for p in self.projects.values()):
+                return False
+            time.sleep(0.3)
+        return True
+
+    def shutdown(self):
+        """Close Corral, and with it everything it launched unless the setting says otherwise."""
+        with self.lock:
+            if self.quitting:
+                return
+            self.quitting = True
+        if settings()["close_all"] and not self.close_projects(lambda: False):
+            self.quitting = False
+            if time.time() - self.seen > 8:
+                open_window()
+            return
+        self.save_state()
+        time.sleep(0.3)
+        os._exit(0)
 
     def loop(self):
         n = 0
@@ -1207,8 +1247,9 @@ def settings(change=None):
             current["language"] = change["language"]
         if change.get("theme") in THEMES:
             current["theme"] = change["theme"]
-        if isinstance(change.get("agents"), bool):
-            current["agents"] = change["agents"]
+        for key in ("agents", "close_all"):
+            if isinstance(change.get(key), bool):
+                current[key] = change[key]
         write_json(DATA / "settings.json", current)
         if isinstance(change.get("autostart"), bool):
             autostart(change["autostart"])
@@ -1312,8 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/decide":
                 return m.decide(b.get("request"), b.get("approve") is True)
             if path == "/api/quit":
-                m.save_state()
-                threading.Timer(0.3, lambda: os._exit(0)).start()
+                threading.Thread(target=m.shutdown, daemon=True).start()
                 return None
             p = m.get(b.get("id"))
             if path == "/api/start":
@@ -1340,14 +1380,77 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
+window = None
+
+
 def open_window():
+    """Corral's own Edge window. Closing it closes Corral, like any other program."""
+    global window
     url = f"http://127.0.0.1:{PORT}/"
     for base in ("ProgramFiles(x86)", "ProgramFiles"):
         edge = os.path.join(os.environ.get(base, ""), "Microsoft", "Edge", "Application", "msedge.exe")
         if os.path.isfile(edge):
-            subprocess.Popen([edge, f"--app={url}", "--window-size=1240,820"])
+            # Its own profile, so that this process lives exactly as long as the window.
+            p = subprocess.Popen([edge, f"--app={url}", "--window-size=1240,820", "--no-first-run",
+                                  "--no-default-browser-check", f"--user-data-dir={DATA / 'window'}"])
+            if manager and (window is None or window.poll() is not None):
+                window = p
+                threading.Thread(target=follow_window, args=(p,), daemon=True).start()
             return
     os.startfile(url)
+
+
+def follow_window(p):
+    opened = time.time()
+    p.wait()
+    # A process that ends at once only handed over to a window that was already open.
+    if time.time() - opened > 5 and settings()["close_all"]:
+        manager.shutdown()
+
+
+# ------------------------------------------------------------------ Guard ---
+def answering():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/ping", timeout=2) as r:
+            return json.load(r).get("app") == "corral"
+    except (OSError, ValueError):
+        return False
+
+
+def guard(pid):
+    """A second, tiny process. If Corral dies, it closes what Corral had launched."""
+    global manager
+    held = {}
+    try:
+        main_process = psutil.Process(pid)
+        while main_process.is_running():
+            names = {v.get("job") for v in read_state().values()} - {None}
+            for name in names - set(held):
+                try:
+                    held[name] = Job(name, existing=True)   # keeps the group reachable
+                except OSError:
+                    pass
+            for name in set(held) - names:
+                held.pop(name).close()
+            time.sleep(1)
+    except psutil.Error:
+        pass
+    if not settings()["close_all"]:
+        return
+    manager = Manager()
+    manager.recover()
+    if any(p.job for p in manager.projects.values()):
+        log("Corral stopped unexpectedly: closing its projects")
+        # If the user opens Corral again meanwhile, it takes over.
+        manager.close_projects(answering)
+    os._exit(0)
+
+
+def read_state():
+    try:
+        return json.loads((DATA / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 manager = None
@@ -1358,6 +1461,8 @@ def main():
     if not WIN:
         sys.exit("Corral only runs on Windows.")
     DATA.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:2] == ["--guard"]:
+        return guard(int(sys.argv[2]))
     show = "--no-window" not in sys.argv
     try:
         server = Server(("127.0.0.1", PORT), Handler)
@@ -1374,6 +1479,10 @@ def main():
     manager = Manager()
     manager.recover()
     agent_token()
+    manager.save_state()
+    subprocess.Popen([sys.executable, str(HERE / "corral.py"), "--guard", str(os.getpid())], close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=CREATE_NO_WINDOW)
     threading.Thread(target=manager.loop, daemon=True).start()
     if show:
         open_window()

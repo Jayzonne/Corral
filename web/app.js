@@ -1,6 +1,6 @@
 const TOKEN = document.querySelector("meta[name=corral]").content, $ = s => document.querySelector(s);
 let state = null, d = null, conf = null, words = {}, lang = "en";
-let page = "overview", sel = null, tab = "apps", err = null, snaps = null, logApp = null, logText = "", seq = 0, frame = "", timer;
+let page = "overview", sel = null, tab = "apps", err = null, snaps = null, logApp = null, logText = "", seq = 0, frame = "", timer, quitting = false;
 
 // ---- language, numbers, theme
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -36,7 +36,7 @@ async function api(path, body) {
   if (!r.ok) throw Object.assign(Error(j.code), { view: j });
   return j;
 }
-const problem = e => e.view ? say(e.view) : t("offline");
+const problem = e => e.view ? say(e.view) : t(quitting ? "quit_done" : conf?.close_all ? "offline_all" : "offline");
 async function act(path, body = {}) {
   err = null;
   try { await api(path, { id: sel, ...body }); } catch (e) { err = problem(e); }
@@ -60,6 +60,7 @@ async function refresh() {
     if (want && !s.projects.some(p => p.id === want)) { state = s; return go("overview"); }
     const next = want ? await api("project?id=" + want) : null;
     if (my !== seq) return;
+    quitting = s.quitting;
     if (d?.task && !next?.task) snaps = null;
     state = s; d = next;
   } catch (e) {
@@ -252,6 +253,7 @@ function settings() {
   <div class="set"><label for="lang" class="check">${esc(t("language"))}</label><select id="lang"><option value="auto">${esc(t("language_auto"))}</option>${Object.entries(conf.languages).map(([k, n]) => `<option value="${k}" lang="${k}">${esc(n)}</option>`).join("")}</select></div>
   <div class="set"><span>${esc(t("theme"))}</span>${themes()}</div>
   <div class="set"><label class="check"><input type="checkbox" id="autostart" ${conf.autostart ? "checked" : ""}>${esc(t("autostart"))}</label></div>
+  <div class="set"><label class="check"><input type="checkbox" id="closeall" ${conf.close_all ? "checked" : ""}>${esc(t("close_all"))}</label></div>
   <div class="set"><span>${esc(t("data_folder"))}</span><span class="muted path">${esc(conf.data)}</span></div>
   <div class="set"><span>${esc(t("version"))}</span><span class="muted num">${esc(conf.version)}</span></div></div>
   <div class="actions" style="margin-top:16px">${button("quit", "quit", "", "danger")}</div></div>`;
@@ -320,6 +322,7 @@ document.addEventListener("input", e => { if (e.target.id === "logq") showLog();
 document.addEventListener("change", async e => {
   if (e.target.id === "logs") { logApp = e.target.value; logText = ""; showLog(); render(); }
   if (e.target.id === "lang") configure({ language: e.target.value });
+  if (e.target.id === "closeall") conf = await api("settings", { close_all: e.target.checked });
   if (e.target.id === "allow") conf = await api("settings", { agents: e.target.checked });
   if (e.target.id === "autostart") { try { conf = await api("settings", { autostart: e.target.checked }); } catch (x) { err = problem(x); e.target.checked = conf.autostart; render(); } }
 });
@@ -376,13 +379,15 @@ document.addEventListener("click", async e => {
       return;
     case "delete": if (await ask(t("delete_ask"), t("remove"))) { try { await api("delete", { id: sel }); go("overview"); } catch (x) { formError(x); } } return;
     case "quit":
-      if (await ask(t("quit_ask"), t("quit"))) {
-        clearInterval(timer); seq++;
+      if (await ask(t(conf.close_all ? "quit_all_ask" : "quit_ask"), t("quit"))) {
+        quitting = true;
         try { await api("quit", {}); } catch { /* the server is gone, as asked */ }
-        document.body.innerHTML = `<main class="empty">${esc(t("quit_done"))}</main>`;
+        go("overview");
       }
   }
 });
+// Closing the window closes the projects too, so the browser asks first.
+addEventListener("beforeunload", e => { if (conf?.close_all && !quitting && $("#main") && state?.projects.some(p => p.status === "running")) e.preventDefault(); });
 document.addEventListener("pointermove", e => {
   const s = e.target.closest?.("svg[data-k]"), T = $("#tip"), k = s?.dataset.k, h = s && d?.history?.filter(p => p[k] != null);
   if (!h || h.length < 2) { T.style.display = "none"; return; }

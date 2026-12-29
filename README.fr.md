@@ -55,6 +55,7 @@ Il te faut Windows 10 ou 11 et [Python 3](https://www.python.org/downloads/). Le
 
 ## Bon à savoir
 
+- Fermer Corral ferme tout ce qu'il a lancé, après t'avoir laissé enregistrer. C'est vrai aussi s'il plante. Tu peux désactiver ce comportement dans les réglages.
 - Une sauvegarde copie des fichiers. Elle ne fige pas les programmes ouverts : enregistre d'abord ton travail.
 - Lance tes outils depuis Corral. Un programme ouvert ailleurs n'est coupé que si tu le rattaches.
 - Les conteneurs Docker, WSL, les services Windows et les programmes lancés en administrateur ne sont pas pris en charge.

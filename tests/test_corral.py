@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -269,6 +270,80 @@ class Lifecycle(unittest.TestCase):
         q.stop()
         self.assertTrue(wait(lambda: not q.job))
         self.assertFalse(pids & set(corral.process_table()))
+
+    def server(self, *kinds):
+        """A real Corral in its own process, with one project running."""
+        data = self.dir / "data"
+        data.mkdir()
+        p = self.project(*kinds)
+        (data / "projects.json").write_text(json.dumps([p.cfg]))
+        env = {**os.environ, "CORRAL_DATA": str(data), "CORRAL_PORT": "47899"}
+        s = subprocess.Popen([sys.executable, str(ROOT / "corral.py"), "--no-window"], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(s.kill)
+        self.assertTrue(wait((data / "agent.json").exists))
+
+        def call(path, header, body):
+            req = urllib.request.Request("http://127.0.0.1:47899" + path, data=json.dumps(body).encode(),
+                                         headers={"X-Corral": header})
+            return json.load(urllib.request.urlopen(req))
+        self.assertTrue(wait(lambda: self.reachable()))
+        page = urllib.request.urlopen("http://127.0.0.1:47899/").read().decode()
+        token = re.search(r'name="corral" content="([^"]+)"', page)[1]
+        call("/api/start", token, {"id": p.id})
+        time.sleep(4)   # long enough for the guard to see the project
+        state = json.loads((data / "state.json").read_text())
+        pids = {int(i) for i in state[p.id]["pids"]}
+        self.assertTrue(pids)
+        return s, pids, lambda path, body: call(path, token, body)
+
+    @staticmethod
+    def reachable():
+        try:
+            return urllib.request.urlopen("http://127.0.0.1:47899/ping").status == 200
+        except OSError:
+            return False
+
+    def alive(self, pids):
+        return pids & set(corral.process_table())
+
+    def test_quitting_closes_everything(self):
+        s, pids, call = self.server("worker")
+        call("/api/quit", {})
+        self.assertIsNotNone(s.wait(20))
+        self.assertFalse(self.alive(pids))
+
+    def test_a_crash_closes_everything_but_lets_work_be_saved(self):
+        s, pids, call = self.server("window", "worker")
+        s.kill()
+        s.wait()
+        time.sleep(5)
+        self.assertTrue(self.alive(pids), "closed without waiting for the save box")
+        self.answer.write_text("yes")
+        self.assertTrue(wait(lambda: not self.alive(pids), 45))
+        self.assertTrue(self.saved.exists())
+
+    def test_the_setting_keeps_projects_open(self):
+        s, pids, call = self.server("worker")
+        call("/api/settings", {"close_all": False})
+        call("/api/quit", {})
+        s.wait(20)
+        time.sleep(4)
+        self.assertEqual(self.alive(pids), pids)
+        for pid in pids:
+            corral.psutil.Process(pid).kill()
+
+    def test_recovers_without_the_guard(self):
+        p = self.project("worker")
+        p.start()
+        wait(lambda: len(self.python(p)) >= 2)
+        self.m.save_state()
+        state = json.loads((corral.DATA / "state.json").read_text())
+        state[p.id]["job"] = None
+        (corral.DATA / "state.json").write_text(json.dumps(state))
+        again = corral.manager = self.m = corral.Manager()
+        again.recover()
+        self.assertEqual(self.python(again.get(p.id)), self.python(p))
 
     @unittest.skipIf(WINE, "Wine reports no per-process CPU time")
     def test_cpu_reading_and_limit(self):
