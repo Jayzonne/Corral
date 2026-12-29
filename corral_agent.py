@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DATA = Path(os.environ.get("CORRAL_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Corral")
 PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 TEXTS = Path(__file__).resolve().parent / "web" / "i18n" / "en.json"

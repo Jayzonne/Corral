@@ -277,7 +277,7 @@ class Lifecycle(unittest.TestCase):
         data.mkdir()
         p = self.project(*kinds)
         (data / "projects.json").write_text(json.dumps([p.cfg]))
-        env = {**os.environ, "CORRAL_DATA": str(data), "CORRAL_PORT": "47899"}
+        env = {**os.environ, "CORRAL_DATA": str(data), "CORRAL_PORT": "47899", "CORRAL_FROZEN_AFTER": "2"}
         s = subprocess.Popen([sys.executable, str(ROOT / "corral.py"), "--no-window"], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(s.kill)
@@ -322,6 +322,59 @@ class Lifecycle(unittest.TestCase):
         self.answer.write_text("yes")
         self.assertTrue(wait(lambda: not self.alive(pids), 45))
         self.assertTrue(self.saved.exists())
+
+    def guard_of(self, server):
+        """The guard process, found by its command line."""
+        out = []
+        for p in corral.psutil.process_iter():
+            try:
+                if "--guard" in p.cmdline():
+                    out.append(p)
+            except (corral.psutil.Error, OSError):
+                pass
+        return out
+
+    def tree(self, pid):
+        table, group = corral.process_table(), [pid]
+        for p in group:
+            group += [c for c, (pp, _) in table.items() if pp == p and c not in group]
+        return group
+
+    def test_ending_the_process_tree_still_closes_everything(self):
+        s, pids, call = self.server("worker")
+        for pid in self.tree(s.pid):
+            if pid not in pids:   # worst case for Corral: only its own processes are ended
+                try:
+                    corral.psutil.Process(pid).kill()
+                except corral.psutil.Error:
+                    pass
+        self.assertTrue(wait(lambda: not self.alive(pids), 30))
+
+    def test_the_guard_is_outside_corrals_process_tree(self):
+        s, pids, call = self.server("window", "worker")
+        guards = {p.pid for p in self.guard_of(s)}
+        self.assertTrue(guards)
+        self.assertFalse(guards & set(self.tree(s.pid)))
+
+    def test_killing_corral_and_its_guard_closes_everything(self):
+        s, pids, call = self.server("window", "worker")
+        for p in self.guard_of(s):
+            p.kill()
+        s.kill()
+        self.assertTrue(wait(lambda: not self.alive(pids), 15))
+
+    def test_a_killed_guard_comes_back(self):
+        s, pids, call = self.server("worker")
+        old = self.guard_of(s)
+        for p in old:
+            p.kill()
+        self.assertTrue(wait(lambda: {p.pid for p in self.guard_of(s)} - {p.pid for p in old}, 30))
+        self.assertTrue(self.alive(pids), "the project must survive the guard")
+
+    def test_a_frozen_corral_closes_everything(self):
+        s, pids, call = self.server("worker")
+        corral.psutil.Process(s.pid).suspend()
+        self.assertTrue(wait(lambda: not self.alive(pids), 60))
 
     def test_the_setting_keeps_projects_open(self):
         s, pids, call = self.server("worker")

@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import psutil
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 WIN = sys.platform == "win32"
 PORT = int(os.environ.get("CORRAL_PORT", "47812"))
 HERE = Path(__file__).resolve().parent
@@ -38,6 +38,7 @@ DATA = Path(os.environ.get("CORRAL_DATA")
 TOKEN = secrets.token_urlsafe(24)
 SAMPLE_S = 2
 HISTORY = 150            # 150 x 2 s = 5 minutes
+FROZEN_AFTER = int(os.environ.get("CORRAL_FROZEN_AFTER", "9"))   # failed checks in a row, about a minute
 CLOSE_GRACE_S = 30       # time programs get to finish once their windows are gone
 NCPU = psutil.cpu_count() or 1
 CREATE_SUSPENDED = 0x4
@@ -102,6 +103,9 @@ if WIN:
     H, D, B = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
     k32.CreateJobObjectW.restype = H
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = k32.OpenMutexW.restype = H
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, B, wintypes.LPCWSTR]
+    k32.OpenMutexW.argtypes = [D, B, wintypes.LPCWSTR]
     k32.OpenJobObjectW.restype = H
     k32.OpenJobObjectW.argtypes = [D, B, wintypes.LPCWSTR]
     k32.AssignProcessToJobObject.argtypes = [H, H]
@@ -133,8 +137,9 @@ class CpuRate(ctypes.Structure):
 class Job:
     """A group of Windows processes.
 
-    Windows does not end it with Corral: shutdown() and the guard do, so that
-    programs get to save first. The guard finds the group by its name.
+    Corral and its guard both hold it open. If one goes, the other closes the
+    programs properly, so that they get to save. If both go, Windows itself ends
+    the group (see kill_on_close): nothing can be left running.
     """
 
     limited = False
@@ -184,11 +189,12 @@ class Job:
             raise ctypes.WinError(ctypes.get_last_error())
         self.limited = bool(percent)
 
-    def kill_on_close(self):
-        """Only for the small GPU probe, never for projects."""
+    def kill_on_close(self, on=True):
+        """Have Windows end the group as soon as no process holds it open any more."""
         buf = (ctypes.c_ubyte * 144)()
-        ctypes.c_uint32.from_buffer(buf, 16).value = 0x2000
-        k32.SetInformationJobObject(self.handle, 9, buf, 144)
+        ctypes.c_uint32.from_buffer(buf, 16).value = 0x2000 if on else 0
+        if not k32.SetInformationJobObject(self.handle, 9, buf, 144):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def terminate(self):
         k32.TerminateJobObject(self.handle, 1)
@@ -491,6 +497,10 @@ class Project:
 
     def apply_limits(self):
         if self.job:
+            try:
+                self.job.kill_on_close(preference("close_all"))
+            except OSError as e:
+                log(f"kill on close: {e}")
             try:
                 self.job.set_cpu_limit(self.cfg.get("cpu_limit") or 0)
             except OSError as e:
@@ -1029,7 +1039,7 @@ class Manager:
             if self.quitting:
                 return
             self.quitting = True
-        if settings()["close_all"] and not self.close_projects(lambda: False):
+        if preference("close_all") and not self.close_projects(lambda: False):
             self.quitting = False
             if time.time() - self.seen > 8:
                 open_window()
@@ -1050,6 +1060,8 @@ class Manager:
                 n += 1
                 if n % 3 == 0:
                     self.watch_manifests()
+                if n % 5 == 0 and not guard_running():
+                    launch("--start-guard", str(os.getpid()))
                 if n % 5 == 0 and any(p.job for p in ps):
                     self.save_state()
             except Exception:
@@ -1240,6 +1252,10 @@ def autostart(value=None):
             return False
 
 
+def preference(key):
+    return {**DEFAULTS, **read_json(DATA / "settings.json", {})}[key]
+
+
 def settings(change=None):
     current = {**DEFAULTS, **read_json(DATA / "settings.json", {})}
     if change:
@@ -1251,6 +1267,8 @@ def settings(change=None):
             if isinstance(change.get(key), bool):
                 current[key] = change[key]
         write_json(DATA / "settings.json", current)
+        for p in list(manager.projects.values()) if manager else []:
+            p.apply_limits()
         if isinstance(change.get("autostart"), bool):
             autostart(change["autostart"])
     return {**current, "autostart": autostart(), "languages": languages(), "version": VERSION,
@@ -1308,7 +1326,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(413, {"code": "bad_action"})
                 body = json.loads(self.rfile.read(n) or b"{}")
             if agent:
-                if not {**DEFAULTS, **read_json(DATA / "settings.json", {})}["agents"]:
+                if not preference("agents"):
                     raise UserError("agents_off")
                 return self.send(200, agent_route(url.path, body))
             self.send(200, self.route(method, url.path, q, body) or {"ok": True})
@@ -1404,7 +1422,7 @@ def follow_window(p):
     opened = time.time()
     p.wait()
     # A process that ends at once only handed over to a window that was already open.
-    if time.time() - opened > 5 and settings()["close_all"]:
+    if time.time() - opened > 5 and preference("close_all"):
         manager.shutdown()
 
 
@@ -1417,10 +1435,29 @@ def answering():
         return False
 
 
+def guard_name(pid):
+    return f"Local\\Corral-guard-{pid}"
+
+
+def guard_running():
+    h = k32.OpenMutexW(0x00100000, False, guard_name(os.getpid()))   # SYNCHRONIZE
+    if h:
+        k32.CloseHandle(h)
+    return bool(h)
+
+
+def launch(*args):
+    subprocess.Popen([sys.executable, str(HERE / "corral.py"), *args], close_fds=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+
+
 def guard(pid):
-    """A second, tiny process. If Corral dies, it closes what Corral had launched."""
+    """A second, tiny process. If Corral dies or freezes, it closes what Corral had launched."""
     global manager
-    held = {}
+    k32.CreateMutexW(None, False, guard_name(pid))
+    if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS: there is a guard already
+        return
+    held, silent, n = {}, 0, 0
     try:
         main_process = psutil.Process(pid)
         while main_process.is_running():
@@ -1432,10 +1469,18 @@ def guard(pid):
                     pass
             for name in set(held) - names:
                 held.pop(name).close()
+            n += 1
+            if n % 5 == 0:
+                # Counting attempts, not time, so that a computer waking from sleep is not a freeze.
+                silent = 0 if answering() else silent + 1
+                if silent >= FROZEN_AFTER:
+                    log("Corral stopped responding")
+                    main_process.kill()
+                    main_process.wait(10)
             time.sleep(1)
     except psutil.Error:
         pass
-    if not settings()["close_all"]:
+    if not preference("close_all"):
         return
     manager = Manager()
     manager.recover()
@@ -1463,6 +1508,9 @@ def main():
     DATA.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:2] == ["--guard"]:
         return guard(int(sys.argv[2]))
+    if sys.argv[1:2] == ["--start-guard"]:
+        # An extra hop: the guard's parent is gone, so ending Corral's process tree misses it.
+        return launch("--guard", sys.argv[2])
     show = "--no-window" not in sys.argv
     try:
         server = Server(("127.0.0.1", PORT), Handler)
@@ -1480,9 +1528,7 @@ def main():
     manager.recover()
     agent_token()
     manager.save_state()
-    subprocess.Popen([sys.executable, str(HERE / "corral.py"), "--guard", str(os.getpid())], close_fds=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=CREATE_NO_WINDOW)
+    launch("--start-guard", str(os.getpid()))
     threading.Thread(target=manager.loop, daemon=True).start()
     if show:
         open_window()
