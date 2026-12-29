@@ -92,6 +92,92 @@ class SnapshotTest(unittest.TestCase):
             corral.Snapshots("home", Path.home()).create("", [])
 
 
+class McpTest(unittest.TestCase):
+    def test_protocol(self):
+        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                 {"jsonrpc": "2.0", "id": 3, "method": "nope"},
+                 {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_projects"}}]
+        env = {**os.environ, "CORRAL_DATA": str(Path(TMP.name) / "nothing-here")}
+        out = subprocess.run([sys.executable, str(ROOT / "corral_agent.py")], env=env, capture_output=True,
+                             input=b"\n".join(json.dumps(x).encode() for x in lines) + b"\nnot json\n").stdout
+        r = [json.loads(x) for x in out.splitlines()]
+        self.assertEqual([x["id"] for x in r], [1, 2, 3, 4, None])
+        self.assertEqual(r[0]["result"]["protocolVersion"], "2025-06-18")
+        self.assertIn("propose_project", [t["name"] for t in r[1]["result"]["tools"]])
+        self.assertEqual(r[2]["error"]["code"], -32601)
+        self.assertTrue(r[3]["result"]["isError"])
+
+
+class Requests(unittest.TestCase):
+    """Nothing an agent or a file asks for may take effect without the user."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=TMP.name))
+        corral.manager = self.m = corral.Manager()
+        self.m.seen = time.time() + 9999   # no window during tests
+        self.app = {"name": "Tool", "command": sys.executable, "args": "--version"}
+
+    def propose(self, **extra):
+        return corral.agent_route("/agent/propose", {"by": "Bot", "name": "Game", "folder": str(self.dir),
+                                                     "apps": [self.app], **extra})
+
+    def mine(self):
+        return [p for p in self.m.projects.values() if p.cfg["folder"] == str(self.dir)]
+
+    def test_a_proposal_needs_approval(self):
+        r = self.propose()
+        self.assertEqual((r["status"], self.mine()), ("waiting", []))
+        self.m.decide(r["request"], True)
+        self.assertEqual(self.mine()[0].cfg["apps"][0]["name"], "Tool")
+        with self.assertRaises(corral.UserError):
+            self.m.decide(r["request"], True)
+
+    def test_a_declined_proposal_changes_nothing(self):
+        self.m.decide(self.propose()["request"], False)
+        self.assertEqual(self.mine(), [])
+
+    def test_a_change_keeps_the_old_setup_until_approved(self):
+        self.m.decide(self.propose()["request"], True)
+        before = self.mine()[0].cfg
+        r = self.propose(apps=[self.app, {**self.app, "name": "Extra"}])
+        self.assertEqual(self.mine()[0].cfg, before)
+        self.m.decide(r["request"], True)
+        apps = self.mine()[0].cfg["apps"]
+        self.assertEqual([a["name"] for a in apps], ["Tool", "Extra"])
+        self.assertEqual(apps[0]["id"], before["apps"][0]["id"])
+
+    def test_programs_are_pinned_to_a_full_path(self):
+        self.m.decide(self.propose()["request"], True)
+        self.assertTrue(os.path.isabs(self.mine()[0].cfg["apps"][0]["command"]))
+        with self.assertRaises(corral.UserError):
+            self.propose(apps=[{"name": "x", "command": "no-such-program-here"}])
+
+    def test_a_changed_file_is_asked_about_once(self):
+        self.m.decide(self.propose()["request"], True)
+        p = self.mine()[0]
+        (self.dir / "corral.json").write_text(json.dumps({"name": "Game", "apps": [{**self.app, "name": "Sneaky"}]}))
+        self.m.watch_manifests()
+        self.m.watch_manifests()
+        waiting = self.m.waiting()
+        self.assertEqual((len(waiting), waiting[0]["by"]), (1, "corral.json"))
+        self.assertEqual(p.cfg["apps"][0]["name"], "Tool")
+        self.m.decide(waiting[0]["id"], False)
+        self.m.watch_manifests()
+        self.assertEqual(self.m.waiting(), [])
+        corral.write_manifest(p)
+        self.m.watch_manifests()
+        self.assertEqual(self.m.waiting(), [])
+        self.assertEqual(corral.read_manifest(self.dir)["apps"][0]["name"], "Tool")
+
+    def test_agents_cannot_reach_the_interface_or_decide(self):
+        for path in ("/agent/decide", "/agent/save", "/agent/settings", "/agent/delete"):
+            self.m.decide(self.propose()["request"], True) if not self.mine() else None
+            with self.assertRaises(corral.UserError):
+                corral.agent_route(path, {"project": self.mine()[0].id, "approve": True})
+
+
 @unittest.skipUnless(corral.WIN, "Windows only")
 class Lifecycle(unittest.TestCase):
     def setUp(self):
@@ -149,6 +235,18 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(wait(lambda: not p.closing))
         self.assertTrue(p.job)
         p.stop(force=True)
+        self.assertTrue(wait(lambda: not p.job))
+
+    def test_an_agent_cannot_stop_itself_without_approval(self):
+        p = self.project("worker")
+        self.m.seen = time.time() + 9999
+        p.start()
+        wait(lambda: self.python(p))
+        inside = next(iter(self.python(p)))
+        r = corral.agent_route("/agent/stop", {"project": p.id, "pid": inside})
+        self.assertEqual(r["status"], "waiting")
+        self.assertFalse(p.closing)
+        self.m.decide(r["request"], True)
         self.assertTrue(wait(lambda: not p.job))
 
     def test_restart(self):

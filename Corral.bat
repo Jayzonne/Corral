@@ -22,6 +22,10 @@ if errorlevel 1 goto fail
 if errorlevel 1 goto fail
 echo ok> "%VENV%\ok"
 :run
+if not "%~1"=="" (
+  "%VENV%\Scripts\python.exe" "%~dp0corral_agent.py" %*
+  exit /b
+)
 start "" "%VENV%\Scripts\pythonw.exe" "%~dp0corral.py"
 exit /b 0
 :fail

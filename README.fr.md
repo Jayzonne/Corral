@@ -32,6 +32,17 @@ CPU, mémoire, GPU, mémoire GPU et activité disque, pour le projet, chaque app
 
 Une sauvegarde copie les fichiers du projet, avec une note. La restauration crée toujours un nouveau dossier : rien n'est écrasé. Le `.git` de ton projet n'est jamais touché.
 
+## Laisse ton IA le configurer
+
+Connecte Claude Code, Codex ou tout autre client MCP local, puis demande : *« Prépare ce projet dans Corral. »* Ton agent trouve les outils installés et propose une configuration. **Rien de nouveau ne se lance sans ton accord.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/request-dark.png">
+  <img src="docs/request-light.png" alt="Claude Code demande à créer un projet, avec le chemin de chaque programme">
+</picture>
+
+Pas de MCP ? N'importe quelle IA peut écrire un fichier `corral.json` dans le dossier du projet. [Connecter un agent (en anglais)](docs/ai-agents.md)
+
 *Les captures montrent des données d'exemple.*
 
 ## Installer

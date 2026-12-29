@@ -9,6 +9,7 @@ The server only listens on 127.0.0.1.
 import collections
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import psutil
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 WIN = sys.platform == "win32"
 PORT = int(os.environ.get("CORRAL_PORT", "47812"))
 HERE = Path(__file__).resolve().parent
@@ -48,7 +49,8 @@ GENERIC = {"cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "node.exe", "pytho
 
 
 THEMES = ("system", "light", "dark")
-DEFAULTS = {"language": "auto", "theme": "system"}
+DEFAULTS = {"language": "auto", "theme": "system", "agents": True}
+MANIFEST = "corral.json"
 
 
 class UserError(Exception):
@@ -810,6 +812,7 @@ class Manager:
         self.projects = {c["id"]: Project(c) for c in read_json(DATA / "projects.json", [])}
         self.gpu = Gpu()
         self.names = ([], 0)
+        self.requests, self.asked, self.seen = {}, {}, 0
 
     def recover(self):
         saved = read_json(DATA / "state.json", {})
@@ -834,14 +837,18 @@ class Manager:
             raise UserError("project_unknown")
         return self.projects[pid]
 
-    def upsert(self, body):
+    def clean(self, body):
+        """Check a project coming from the form, an agent or a corral.json file."""
         name, folder = str(body.get("name", "")).strip(), str(body.get("folder", "")).strip().strip('"')
         if not name:
             raise UserError("name_required")
         if not os.path.isabs(folder) or not os.path.isdir(folder):
             raise UserError("folder_invalid")
         apps = []
-        for a in body.get("apps") or []:
+        given = body.get("apps") or []
+        if not isinstance(given, list) or len(given) > 40 or not all(isinstance(a, dict) for a in given):
+            raise UserError("bad_action")
+        for a in given:
             if not str(a.get("command", "")).strip():
                 raise UserError("command_required")
             kind = a.get("kind") if a.get("kind") in ("window", "console", "background") else "window"
@@ -861,13 +868,20 @@ class Manager:
             if not 1 <= v <= top:
                 raise UserError("limit_range", max=top)
             return v
-        cfg = {"name": name[:80], "folder": folder, "apps": apps,
-               "cpu_limit": number("cpu_limit", 100), "mem_alert": number("mem_alert", 4096)}
+        return {"name": name[:80], "folder": folder, "apps": apps,
+                "cpu_limit": number("cpu_limit", 100), "mem_alert": number("mem_alert", 4096)}
+
+    def upsert(self, body):
+        return self.apply(self.clean(body), body.get("id"))
+
+    def apply(self, cfg, project_id=None):
         with self.lock:
-            if body.get("id"):
-                p = self.get(body["id"])
+            # What the user saves is what counts: don't ask again about the same file.
+            cfg = {**cfg, "manifest": manifest_hash(cfg["folder"])}
+            if project_id:
+                p = self.get(project_id)
                 with p.lock:
-                    kept = {a["id"] for a in apps}
+                    kept = {a["id"] for a in cfg["apps"]}
                     if any(o not in kept for i, o in p.owner.items() if o and i in p.pids()):
                         raise UserError("app_running")
                     p.cfg = {"id": p.id, **cfg}
@@ -885,6 +899,78 @@ class Manager:
                 raise UserError("project_running")
             del self.projects[pid]
             self.save_config()
+
+    # -- requests: what an agent or a corral.json asks for, until the user decides
+    def pin(self, body, known=()):
+        """Resolve programs now, so that what the user approves is exactly what will run."""
+        cfg = self.clean(body)
+        ids = {a["name"].lower(): a["id"] for a in known}
+        for a in cfg["apps"]:
+            path = resolve(a["command"], cfg["folder"])
+            if not path:
+                raise UserError("program_missing", name=a["name"], command=a["command"])
+            a["command"], a["args"] = os.path.abspath(path), os.path.expandvars(a["args"])
+            a["id"] = ids.pop(a["name"].lower(), None) or uuid.uuid4().hex[:8]
+        return cfg
+
+    def request(self, kind, by, project=None, cfg=None):
+        with self.lock:
+            def same(q):
+                return (q["status"] == "waiting" and q["kind"] == kind and q["project"] == project
+                        and (project or q["cfg"]["folder"].lower() == cfg["folder"].lower()))
+            for q in [q for q in self.requests.values() if same(q)]:
+                q["status"] = "replaced"
+            if sum(q["status"] == "waiting" for q in self.requests.values()) >= 10:
+                raise UserError("too_many_requests")
+            q = {"id": uuid.uuid4().hex[:12], "kind": kind, "by": str(by)[:60], "project": project, "cfg": cfg,
+                 "at": time.time(), "status": "waiting", "error": None}
+            self.requests[q["id"]] = q
+            for old in sorted(self.requests.values(), key=lambda q: q["at"])[:-50]:
+                if old["status"] != "waiting":
+                    del self.requests[old["id"]]
+        if time.time() - self.seen > 8:   # nobody is looking: bring the window up
+            open_window()
+        return q
+
+    def decide(self, request_id, approve):
+        with self.lock:
+            q = self.requests.get(request_id)
+            if not q or q["status"] != "waiting":
+                raise UserError("request_gone")
+            if approve:
+                if q["cfg"]:
+                    q["project"] = self.apply(q["cfg"], q["project"])["id"]
+                else:
+                    self.get(q["project"]).stop(restart=q["kind"] == "restart")
+                q["status"] = "approved"
+            else:
+                q["status"] = "declined"
+                if q["cfg"] and q["project"] in self.projects:
+                    p = self.projects[q["project"]]
+                    p.cfg = {**p.cfg, "manifest": manifest_hash(p.cfg["folder"])}
+                    self.save_config()
+        return {"project": q["project"]}
+
+    def waiting(self):
+        out = []
+        for q in sorted(list(self.requests.values()), key=lambda q: q["at"]):
+            if q["status"] == "waiting":
+                p = self.projects.get(q["project"])
+                out.append({**q, "current": p.cfg if p else None, "name": q["cfg"]["name"] if q["cfg"] else p and p.cfg["name"]})
+        return out
+
+    def watch_manifests(self):
+        """A corral.json that changed is a request like any other."""
+        for p in list(self.projects.values()):
+            h = manifest_hash(p.cfg["folder"])
+            if not h or h == p.cfg.get("manifest"):
+                self.asked.pop(p.id, None)
+            elif self.asked.get(p.id) != h:
+                self.asked[p.id] = h
+                try:
+                    self.request("update", MANIFEST, p.id, self.pin(read_manifest(p.cfg["folder"]), p.cfg["apps"]))
+                except UserError as e:
+                    p.message = note("manifest_bad", detail=e.code + " " + " ".join(map(str, e.params.values())))
 
     def externals(self, project):
         """Programs of this project already open elsewhere: stopping would miss them."""
@@ -905,7 +991,8 @@ class Manager:
 
     def state(self):
         vm = psutil.virtual_memory()
-        return {"projects": [p.summary() for p in list(self.projects.values())],
+        self.seen = time.time()
+        return {"requests": self.waiting(), "projects": [p.summary() for p in list(self.projects.values())],
                 "machine": {"cpu": self.cpu, "mem": vm.total - vm.available, "mem_total": vm.total,
                             "vram_total": self.gpu.total}}
 
@@ -921,11 +1008,125 @@ class Manager:
                 for p in ps:
                     p.sample(self.gpu)
                 n += 1
+                if n % 3 == 0:
+                    self.watch_manifests()
                 if n % 5 == 0 and any(p.job for p in ps):
                     self.save_state()
             except Exception:
                 log(traceback.format_exc())
             time.sleep(SAMPLE_S)
+
+
+# ------------------------------------------------------------- corral.json ---
+def manifest_hash(folder):
+    try:
+        return hashlib.sha256((Path(folder) / MANIFEST).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def read_manifest(folder):
+    f = Path(folder) / MANIFEST
+    try:
+        if f.stat().st_size > 200_000:
+            raise ValueError("too large")
+        data = json.loads(f.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
+        raise UserError("manifest_missing")
+    except (OSError, ValueError) as e:
+        raise UserError("manifest_bad", detail=str(e))
+    return {"name": data.get("name") or Path(folder).name, "folder": str(folder), "apps": data.get("apps"),
+            "cpu_limit": data.get("cpu_limit"), "mem_alert": data.get("mem_alert")}
+
+
+def write_manifest(project):
+    c = project.cfg
+    data = {"name": c["name"], "apps": [{k: a[k] for k in ("name", "command", "args", "kind", "auto")} for a in c["apps"]]}
+    data.update({k: c[k] for k in ("cpu_limit", "mem_alert") if c.get(k)})
+    try:
+        write_json(Path(c["folder"]) / MANIFEST, data)
+    except OSError as e:
+        raise UserError("failed", detail=str(e))
+    project.cfg = {**c, "manifest": manifest_hash(c["folder"])}
+    manager.save_config()
+    project.message = note("manifest_written", path=str(Path(c["folder"]) / MANIFEST))
+
+
+# ---------------------------------------------------------------- Agents ---
+def agent_token():
+    """Lets corral_agent.py in. Opens only the /agent/ routes, never the interface's."""
+    f = DATA / "agent.json"
+    token = read_json(f, {}).get("token")
+    if not token:
+        token = secrets.token_urlsafe(24)
+        write_json(f, {"token": token, "port": PORT})
+    return token
+
+
+def agent_view(p):
+    s, last = p.summary(), p.history[-1] if p.history and p.job else {}
+    running = {p.owner.get(i) for i in p.pids()}
+    return {"id": p.id, "name": s["name"], "folder": s["folder"], "status": s["status"], "waiting_for_windows": s["waiting"],
+            "usage": {"cpu_percent": last.get("cpu"), "memory_bytes": last.get("mem"), "gpu_percent": last.get("gpu"),
+                      "gpu_memory_bytes": last.get("vram")} if last else None,
+            "cpu_limit": p.cfg["cpu_limit"], "mem_alert": p.cfg["mem_alert"],
+            "apps": [{**{k: a[k] for k in ("id", "name", "command", "args", "kind", "auto")}, "running": a["id"] in running}
+                     for a in p.cfg["apps"]]}
+
+
+def agent_route(path, b):
+    m, by = manager, b.get("by") or "AI"
+    if path == "/agent/projects":
+        return {"projects": [agent_view(p) for p in list(m.projects.values())]}
+    if path == "/agent/detect":
+        return {"apps": detect(str(b.get("folder") or ""))}
+    if path == "/agent/propose":
+        p = m.get(b["project"]) if b.get("project") else None
+        if not p:   # the same folder is the same project
+            folder = os.path.normcase(os.path.abspath(str(b.get("folder") or "")))
+            p = next((x for x in list(m.projects.values())
+                      if os.path.normcase(os.path.abspath(x.cfg["folder"])) == folder), None)
+        body = {**(p.cfg if p else {}), **{k: b[k] for k in ("name", "folder", "apps", "cpu_limit", "mem_alert") if k in b}}
+        q = m.request("update" if p else "create", by, p.id if p else None, m.pin(body, p.cfg["apps"] if p else ()))
+        return {"request": q["id"], "status": q["status"]}
+    if path == "/agent/request":
+        q, end = m.requests.get(b.get("request")), time.time() + min(30, float(b.get("wait") or 0))
+        if not q:
+            raise UserError("request_gone")
+        while q["status"] == "waiting" and time.time() < end:
+            time.sleep(0.3)
+        return {"request": q["id"], "status": q["status"], "project": q["project"]}
+    p = m.get(b.get("project"))
+    if path == "/agent/project":
+        return agent_view(p)
+    if path == "/agent/start":
+        p.start(b.get("app"))
+        return agent_view(p)
+    if path == "/agent/stop":
+        kind = "restart" if b.get("restart") else "stop"
+        target = p.app_pids(b["app"], p.refresh_owners()) if b.get("app") else p.pids()
+        if b.get("pid") in target:   # it would shut itself down: the user decides
+            q = m.request(kind, by, p.id)
+            return {"request": q["id"], "status": q["status"], "reason": "you run inside this project"}
+        p.stop(b.get("app"), restart=bool(b.get("restart")))
+        return {"status": "closing"}
+    if path == "/agent/logs":
+        return read_log(p, b.get("app"))
+    if path == "/agent/snapshot":
+        p.snapshot(str(b.get("note") or ""))
+        return {"status": "started"}
+    raise UserError("bad_action")
+
+
+def read_log(p, app_id):
+    f = p.log_path(p.app(app_id)["id"])
+    if not f.exists():
+        return {"text": ""}
+    with open(f, "rb") as h:
+        h.seek(max(0, f.stat().st_size - 100_000))
+        return {"text": h.read().decode("utf-8", "replace")}
 
 
 # -------------------------------------------------------------- Detection ---
@@ -1006,11 +1207,14 @@ def settings(change=None):
             current["language"] = change["language"]
         if change.get("theme") in THEMES:
             current["theme"] = change["theme"]
+        if isinstance(change.get("agents"), bool):
+            current["agents"] = change["agents"]
         write_json(DATA / "settings.json", current)
         if isinstance(change.get("autostart"), bool):
             autostart(change["autostart"])
     return {**current, "autostart": autostart(), "languages": languages(), "version": VERSION,
-            "data": str(DATA)}
+            "data": str(DATA), "python": str(Path(sys.executable).with_name("python.exe")),
+            "agent": str(HERE / "corral_agent.py")}
 
 
 # ----------------------------------------------------------------- Server ---
@@ -1053,7 +1257,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not f.is_file():
                     return self.send(404, {"code": "bad_action"})
                 return self.send(200, f.read_bytes(), STATIC[m[2]] + "; charset=utf-8")
-            if not secrets.compare_digest(self.headers.get("X-Corral", ""), TOKEN):
+            agent = url.path.startswith("/agent/")
+            if not secrets.compare_digest(self.headers.get("X-Corral", ""), agent_token() if agent else TOKEN):
                 return self.send(403, {"code": "session_expired"})
             body = {}
             if method == "POST":
@@ -1061,6 +1266,10 @@ class Handler(BaseHTTPRequestHandler):
                 if n > 1_000_000:
                     return self.send(413, {"code": "bad_action"})
                 body = json.loads(self.rfile.read(n) or b"{}")
+            if agent:
+                if not {**DEFAULTS, **read_json(DATA / "settings.json", {})}["agents"]:
+                    raise UserError("agents_off")
+                return self.send(200, agent_route(url.path, body))
             self.send(200, self.route(method, url.path, q, body) or {"ok": True})
         except UserError as e:
             self.send(400, e.view())
@@ -1092,17 +1301,16 @@ class Handler(BaseHTTPRequestHandler):
                 return Snapshots(p.id, p.cfg["folder"]).list()
             if path == "/api/log":
                 p = m.get(q.get("id"))
-                f = p.log_path(p.app(q.get("app"))["id"])
-                if not f.exists():
-                    return {"text": ""}
-                with open(f, "rb") as h:
-                    h.seek(max(0, f.stat().st_size - 100_000))
-                    return {"text": h.read().decode("utf-8", "replace")}
+                return read_log(p, q.get("app"))
+            if path == "/api/manifest":
+                return read_manifest(q.get("folder", "").strip().strip('"'))
         else:
             if path == "/api/save":
                 return m.upsert(b)
             if path == "/api/settings":
                 return settings(b)
+            if path == "/api/decide":
+                return m.decide(b.get("request"), b.get("approve") is True)
             if path == "/api/quit":
                 m.save_state()
                 threading.Timer(0.3, lambda: os._exit(0)).start()
@@ -1120,6 +1328,8 @@ class Handler(BaseHTTPRequestHandler):
                 return p.snapshot(str(b.get("note") or ""))
             if path == "/api/restore":
                 return p.restore(str(b.get("sha") or ""))
+            if path == "/api/export":
+                return write_manifest(p)
             if path == "/api/delete":
                 return m.delete(p.id)
         raise UserError("bad_action")
@@ -1163,6 +1373,7 @@ def main():
         return
     manager = Manager()
     manager.recover()
+    agent_token()
     threading.Thread(target=manager.loop, daemon=True).start()
     if show:
         open_window()

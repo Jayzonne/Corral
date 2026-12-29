@@ -90,18 +90,21 @@ function side() {
   const nav = (to, label) => `<button class="nav" data-go="${to}" aria-current="${page === to}">${esc(t(label))}</button>`;
   if (!$("#list")) $("#side").innerHTML = `<div class="brand"><img src="/logo.svg" alt="">Corral</div><button id="searchb" data-act="find"></button><div id="top"></div><div class="side-h"></div><div id="list"></div><div id="bottom"></div>`;
   put($("#searchb"), `<span>${esc(t("search"))}</span><kbd>Ctrl K</kbd>`);
-  put($("#top"), nav("overview", "overview"));
+  const n = state.requests.length;
+  put($("#top"), nav("overview", "overview") + (n || page === "requests" ? `<button class="nav" data-go="requests" aria-current="${page === "requests"}">${esc(t("requests"))} <span class="count num">${n}</span></button>` : ""));
   put($(".side-h"), `<span>${esc(t("projects"))}</span><button class="small" data-go="new">+ ${esc(t("new_project"))}</button>`);
   put($("#list"), state.projects.map(p => `<button class="nav" data-go="project" data-id="${p.id}" aria-current="${p.id === sel}">${esc(p.name)}<small>${badge(p.status)}${p.now ? `<span class="num"> · ${pct(p.now.cpu)} · ${size(p.now.mem)}</span>` : ""}</small></button>`).join(""));
-  put($("#bottom"), nav("settings", "settings") + themes());
+  put($("#bottom"), nav("agents", "agents") + nav("settings", "settings") + themes());
 }
 function render() {
   if (page === "new" || page === "edit") return;
-  ({ overview, project, settings })[page]();
+  ({ overview, project, settings, requests, agents })[page]();
 }
 const notice = (text, buttons = "", cls = "") => `<div class="notice ${cls}"${cls ? ' role="alert"' : ""}><span>${esc(text)}</span>${buttons}</div>`;
 const button = (action, label, extra = "", cls = "small") => `<button class="${cls}" data-act="${action}" ${extra}>${esc(t(label))}</button>`;
-const errors = () => err ? notice(err, button("ok", "dismiss"), "warn") : "";
+const pending = () => state.requests.length ? notice(t("requests_waiting", { n: state.requests.length }), `<button class="small primary" data-go="requests">${esc(t("review"))}</button>`, "warn") : "";
+const errors = () => pending() + problems();
+const problems = () => err ? notice(err, button("ok", "dismiss"), "warn") : "";
 
 // ---- overview
 const METRICS = [["cpu", pct, () => 100], ["mem", size, () => state.machine.mem_total], ["gpu", pct, () => 100], ["vram", size, () => state.machine.vram_total]];
@@ -111,7 +114,7 @@ function meter(v, max, f) {
 }
 function overview() {
   const m = state.machine, ps = state.projects;
-  if (!ps.length) return put($("#main"), `<div class="empty"><h1>${esc(t("empty_title"))}</h1><p>${esc(t("empty_text"))}</p><button class="primary" data-go="new">${esc(t("new_project"))}</button></div>`);
+  if (!ps.length) return put($("#main"), `${errors()}<div class="empty"><h1>${esc(t("empty_title"))}</h1><p>${esc(t("empty_text"))}</p><button class="primary" data-go="new">${esc(t("new_project"))}</button></div>`);
   const rows = ps.map(p => {
     const n = p.now, id = `data-id="${p.id}"`;
     return `<tr><td><button class="link" data-go="project" ${id}>${esc(p.name)}</button><div>${badge(p.status)}</div></td>${METRICS.map(([k, f, max]) => `<td class="num">${n ? meter(n[k], max(), f) : "–"}</td>`).join("")}<td class="num">${p.started ? dur(p.started) : "–"}</td><td>${p.status === "running" ? button("stop", "stop", id) : p.status === "stopped" ? button("start", "start", id) : ""}</td></tr>`;
@@ -212,6 +215,35 @@ function snapList() {
   put(S, `<div class="box">${snaps.items.map(s => `<div class="snap"><div><b>${esc(s.note || t("no_note"))}</b><div class="muted">${esc(when(s.at))}${s.apps?.length ? " · " + esc(t("was_open", { names: s.apps.join(", ") })) : ""}</div>${s.nested?.length ? `<div class="wait">${esc(t("nested", { names: names(s.nested) }))}</div>` : ""}${s.ignored_count ? `<div class="muted">${esc(t("ignored", { names: names(s.ignored, s.ignored_count) }))}</div>` : ""}</div>${button("restore", "restore", `data-sha="${s.sha}" ${d.task ? "disabled" : ""}`)}</div>`).join("")}</div><p class="muted">${esc(t("disk_used", { size: size(snaps.size) }))}</p>`);
 }
 
+// ---- requests from agents and corral.json
+function requests() {
+  const M = $("#main"), kinds = k => esc(t("kind_" + k));
+  const card = q => {
+    const old = q.current?.apps ?? [], c = q.cfg;
+    const same = (a, b) => ["name", "command", "args", "kind", "auto"].every(k => a[k] === b[k]);
+    const rows = c?.apps.map(a => {
+      const was = old.find(o => o.id === a.id), tag = q.kind === "create" ? "" : !was ? "new_tag" : same(a, was) ? "" : "changed_tag";
+      return `<tr><td><b>${esc(a.name)}</b>${tag ? ` <span class="wait">${esc(t(tag))}</span>` : ""}</td><td class="cmd">${esc(a.command)}</td><td class="cmd">${esc(a.args) || "–"}</td><td>${kinds(a.kind)}</td></tr>`;
+    }).join("");
+    const gone = old.filter(o => c && !c.apps.some(a => a.id === o.id)).map(o => o.name);
+    const limits = c ? [c.cpu_limit && `${t("cpu_limit")} : ${c.cpu_limit}`, c.mem_alert && `${t("mem_alert")} : ${c.mem_alert}`].filter(Boolean) : [];
+    return `<div class="request box"><div class="pad"><b>${esc(t("req_" + q.kind, { by: q.by, name: q.name }))}</b><div class="muted path">${esc(c?.folder ?? q.current?.folder)}</div>${limits.map(l => `<div class="muted">${esc(l)}</div>`).join("")}${gone.length ? `<div class="wait">${esc(t("removed_apps", { names: gone.join(", ") }))}</div>` : ""}</div>${rows ? `<table><thead><tr><th>${esc(t("application"))}</th><th>${esc(t("program"))}</th><th>${esc(t("options"))}</th><th>${esc(t("opens_in"))}</th></tr></thead><tbody>${rows}</tbody></table>` : ""}<div class="pad row"><span class="grow muted">${rows ? esc(t("req_warning")) : ""}</span>${button("decline", "decline", `data-request="${q.id}"`, "")}${button("approve", "approve", `data-request="${q.id}"`, "primary")}</div></div>`;
+  };
+  put(M, `<h1>${esc(t("requests"))}</h1>${problems()}${state.requests.map(card).join("") || `<div class="empty">${esc(t("no_requests"))}</div>`}`);
+}
+
+// ---- connect an agent
+function agents() {
+  const M = $("#main");
+  if (frame === "agents") return put($("#serr"), errors());
+  frame = "agents"; M._h = null;
+  const quoted = `"${conf.python}" "${conf.agent}"`;
+  const json = JSON.stringify({ mcpServers: { corral: { command: conf.python, args: [conf.agent] } } }, null, 2);
+  const block = (title, help, text) => `<h2>${esc(title)}</h2><div class="muted">${esc(t(help))}</div><div class="box code"><pre>${esc(text)}</pre>${button("copycode", "copy")}</div>`;
+  M.innerHTML = `<div class="settings"><h1>${esc(t("agents"))}</h1><div id="serr"></div><p>${esc(t("agents_text"))}</p><div class="box"><div class="set"><label class="check"><input type="checkbox" id="allow" ${conf.agents ? "checked" : ""}>${esc(t("agents_allow"))}</label></div></div>
+  ${block("Claude Code", "agents_run", `claude mcp add --scope user corral -- ${quoted}`)}${block("Codex", "agents_run", `codex mcp add corral -- ${quoted}`)}${block(t("agents_other"), "agents_json", json)}<h2>corral.json</h2><p class="muted">${esc(t("agents_file"))}</p></div>`;
+}
+
 // ---- settings
 function settings() {
   if (frame === "settings") return put($("#serr"), errors());
@@ -232,9 +264,9 @@ function editor(p) {
   const M = $("#main"); page = p ? "edit" : "new"; frame = ""; M._h = null; if (!p) sel = null;
   const limit = (key, max) => `<label>${esc(t(key))}<input name="${key}" type="number" min="1" ${max ? `max="${max}"` : ""} value="${p?.[key] ?? ""}" placeholder="${esc(t("none"))}"></label>`;
   M.innerHTML = `<form><h1>${esc(t(p ? "edit_project" : "new_project"))}</h1><div id="ferr"></div><div class="grid" style="margin-top:16px"><label>${esc(t("name"))}<input name="pname" value="${esc(p?.name)}"></label><label>${esc(t("folder"))}<input name="folder" value="${esc(p?.folder)}" placeholder="C:\\…" spellcheck="false"></label></div>
-  <h2>${esc(t("applications"))}</h2><div id="apps">${(p?.apps ?? []).map(appForm).join("")}</div><div class="row"><button type="button" data-act="detect">${esc(t("detect"))}</button><button type="button" data-act="addapp">${esc(t("add_app"))}</button><span class="muted" id="dmsg" role="status"></span></div>
+  <h2>${esc(t("applications"))}</h2><div id="apps">${(p?.apps ?? []).map(appForm).join("")}</div><div class="row"><button type="button" data-act="detect">${esc(t("detect"))}</button><button type="button" data-act="readfile">${esc(t("manifest_load"))}</button><button type="button" data-act="addapp">${esc(t("add_app"))}</button><span class="muted" id="dmsg" role="status"></span></div>
   <h2>${esc(t("limits"))}</h2><div class="grid">${limit("cpu_limit", 100)}${limit("mem_alert")}</div>
-  <div class="row"><button class="primary">${esc(t("save"))}</button><button type="button" data-act="back">${esc(t("cancel"))}</button><span class="grow"></span>${p ? `<button type="button" class="danger" data-act="delete">${esc(t("delete"))}</button>` : ""}</div></form>`;
+  <div class="row"><button class="primary">${esc(t("save"))}</button><button type="button" data-act="back">${esc(t("cancel"))}</button><span class="grow"></span>${p ? `<button type="button" data-act="export">${esc(t("manifest_save"))}</button><button type="button" class="danger" data-act="delete">${esc(t("delete"))}</button>` : ""}</div></form>`;
   side(); M.scrollTop = 0; M.querySelector("input").focus();
 }
 const readApps = () => [...document.querySelectorAll(".appf")].map(e => {
@@ -252,7 +284,7 @@ function commands() {
     if (p.status === "running") out.push([`${t("stop")} ${p.name}`, "", () => act("stop", { id: p.id })], [`${t("restart")} ${p.name}`, "", () => act("stop", { id: p.id, restart: true })]);
     if (p.status === "stopped") out.push([`${t("start")} ${p.name}`, "", () => act("start", { id: p.id })]);
   }
-  out.push([t("overview"), "", () => go("overview")], [t("new_project"), "", () => editor()], [t("settings"), "", () => go("settings")]);
+  out.push([t("overview"), "", () => go("overview")], [t("new_project"), "", () => editor()], [t("agents"), "", () => go("agents")], [t("settings"), "", () => go("settings")]);
   for (const k of ["light", "dark", "system"]) out.push([`${t("theme")} · ${t("theme_" + k)}`, "", () => configure({ theme: k })]);
   for (const [k, n] of Object.entries(conf.languages)) out.push([`${t("language")} · ${n}`, "", () => configure({ language: k })]);
   return out;
@@ -288,6 +320,7 @@ document.addEventListener("input", e => { if (e.target.id === "logq") showLog();
 document.addEventListener("change", async e => {
   if (e.target.id === "logs") { logApp = e.target.value; logText = ""; showLog(); render(); }
   if (e.target.id === "lang") configure({ language: e.target.value });
+  if (e.target.id === "allow") conf = await api("settings", { agents: e.target.checked });
   if (e.target.id === "autostart") { try { conf = await api("settings", { autostart: e.target.checked }); } catch (x) { err = problem(x); e.target.checked = conf.autostart; render(); } }
 });
 document.addEventListener("click", async e => {
@@ -299,6 +332,21 @@ document.addEventListener("click", async e => {
   if (b.dataset.tab) { tab = b.dataset.tab; if (tab === "snaps") snaps = null; return project(); }
   switch (b.dataset.act) {
     case "find": return find();
+    case "approve": case "decline": {
+      b.disabled = true; err = null;
+      const yes = b.dataset.act === "approve";
+      try { const r = await api("decide", { request: b.dataset.request, approve: yes }); if (yes && r.project) { tab = "apps"; return go("project", r.project); } } catch (x) { err = problem(x); }
+      return refresh();
+    }
+    case "copycode": await navigator.clipboard.writeText(b.parentNode.querySelector("pre").textContent); b.textContent = t("copied"); setTimeout(() => b.textContent = t("copy"), 1500); return;
+    case "readfile":
+      try {
+        const f = document.querySelector("form").elements, m = await api("manifest?folder=" + encodeURIComponent(f.folder.value));
+        f.pname.value ||= m.name; f.cpu_limit.value = m.cpu_limit ?? ""; f.mem_alert.value = m.mem_alert ?? "";
+        $("#apps").innerHTML = (Array.isArray(m.apps) ? m.apps : []).map(a => appForm({ ...a, id: readApps().find(x => x.name === a.name)?.id })).join("");
+      } catch (x) { formError(x); }
+      return;
+    case "export": if (await ask(t("manifest_save_ask"), t("manifest_save"))) { try { await api("export", { id: sel }); go("project", sel); } catch (x) { formError(x); } } return;
     case "edit": return editor(d.cfg);
     case "back": return page === "edit" ? go("project", sel) : go("overview");
     case "ok": err = null; return render();

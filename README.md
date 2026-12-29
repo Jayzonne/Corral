@@ -44,6 +44,17 @@ A snapshot saves the project's files with a note. Restoring always creates a new
   <img src="docs/snapshots-light.png" alt="The list of snapshots of a project">
 </picture>
 
+## Let your AI set it up
+
+Connect Claude Code, Codex or any other local MCP client, then ask: *"Set this project up in Corral."* Your agent finds the installed tools and proposes a setup. **Nothing new runs until you approve it.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/request-dark.png">
+  <img src="docs/request-light.png" alt="Claude Code asks to create a project, with the full path of each program and buttons to approve or decline">
+</picture>
+
+No MCP? Any AI can write a `corral.json` in the project folder instead. [How to connect an agent](docs/ai-agents.md)
+
 *Screenshots show sample data.*
 
 ## Install
@@ -74,7 +85,7 @@ You need Windows 10 or 11 and [Python 3](https://www.python.org/downloads/). Sna
 
 ## How it works
 
-Each project gets a Windows [Job Object](https://learn.microsoft.com/windows/win32/procthread/job-objects). A program joins it before its first instruction runs, and everything it launches joins too. Corral reads the figures for the whole job and can end it in one call. The app is a single Python file and a small web interface with no framework.
+Each project gets a Windows [Job Object](https://learn.microsoft.com/windows/win32/procthread/job-objects). A program joins it before its first instruction runs, and everything it launches joins too. Corral reads the figures for the whole job and can end it in one call. The app is two Python files and a small web interface with no framework.
 
 ## Contribute
 
