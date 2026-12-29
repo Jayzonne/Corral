@@ -1,0 +1,218 @@
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TMP = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ["CORRAL_DATA"] = str(Path(TMP.name) / "data")
+sys.path.insert(0, str(ROOT))
+import corral  # noqa: E402
+
+corral.DATA.mkdir()
+HERE = Path(__file__).parent
+WINE = corral.WIN and hasattr(ctypes.windll.ntdll, "wine_get_version")
+
+
+def wait(check, seconds=20):
+    end = time.time() + seconds
+    while time.time() < end:
+        if check():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+class Translations(unittest.TestCase):
+    def test_every_language_has_every_text(self):
+        texts = {f.stem: json.loads(f.read_text(encoding="utf-8")) for f in (ROOT / "web/i18n").glob("*.json")}
+        self.assertGreaterEqual(len(texts), 5)
+        for lang, words in texts.items():
+            self.assertEqual(set(words), set(texts["en"]), lang)
+            for key, text in words.items():
+                self.assertTrue(text.strip(), f"{lang}: {key}")
+                self.assertEqual(sorted(re.findall(r"\{\w+\}", text)),
+                                 sorted(re.findall(r"\{\w+\}", texts["en"][key])), f"{lang}: {key}")
+
+    def test_every_code_is_translated(self):
+        words = json.loads((ROOT / "web/i18n/en.json").read_text(encoding="utf-8"))
+        source = (ROOT / "corral.py").read_text(encoding="utf-8")
+        for code in re.findall(r'(?:UserError|note)\("(\w+)"', source):
+            self.assertIn(code, words)
+
+
+class Gpu(unittest.TestCase):
+    def test_uses_the_busiest_engine(self):
+        g = corral.Gpu()
+        g.parse({"e": [["pid_5_luid_0_eng_0_engtype_3D", 40], ["pid_6_luid_0_eng_0_engtype_3D", 30],
+                       ["pid_5_luid_0_eng_1_engtype_Copy", 5]], "m": [["pid_5_luid_0_phys_0", 100]]})
+        self.assertEqual(g.usage([5, 6]), (70, 100))
+        self.assertEqual(g.usage([7]), (0, 0))
+
+    def test_no_reading_is_not_zero(self):
+        self.assertEqual(corral.Gpu().usage([5]), (None, None))
+
+
+class SnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=TMP.name)) / "Game"
+        for d in ("Content", "Intermediate", "Plugins/P/Binaries"):
+            (self.dir / d).mkdir(parents=True)
+        (self.dir / "Game.uproject").write_text("{}")
+        (self.dir / "Intermediate/cache").write_text("x")
+        (self.dir / "Plugins/P/Binaries/p.dll").write_text("x")
+        (self.dir / ".gitattributes").write_text("*.uasset filter=lfs text\n")
+        self.asset = self.dir / "Content/niveau é.uasset"
+        self.asset.write_bytes(b"one\r\ntwo\n")
+        self.snaps = corral.Snapshots(self.dir.parent.name, self.dir)
+
+    def test_restore_goes_to_a_new_folder(self):
+        self.snaps.create("first", ["Unreal"])
+        self.asset.write_bytes(b"changed")
+        self.snaps.create("second", [])
+        items = self.snaps.list()["items"]
+        self.assertEqual([i["note"] for i in items], ["second", "first"])
+        out = Path(self.snaps.restore(items[1]["sha"]))
+        self.assertEqual((out / "Content/niveau é.uasset").read_bytes(), b"one\r\ntwo\n")
+        self.assertEqual(self.asset.read_bytes(), b"changed")
+        self.assertTrue((out / "Plugins/P/Binaries/p.dll").exists())
+        self.assertFalse((out / "Intermediate").exists())
+        self.assertNotEqual(str(out), self.snaps.restore(items[1]["sha"]))
+
+    def test_refuses_unknown_snapshots_and_the_home_folder(self):
+        with self.assertRaises(corral.UserError):
+            self.snaps.restore("--force")
+        with self.assertRaises(corral.UserError):
+            corral.Snapshots("home", Path.home()).create("", [])
+
+
+@unittest.skipUnless(corral.WIN, "Windows only")
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=TMP.name))
+        self.answer, self.saved = self.dir / "answer", self.dir / "saved"
+        corral.manager = self.m = corral.Manager()
+
+    def tearDown(self):
+        for p in self.m.projects.values():
+            if p.job:
+                p.job.terminate()
+        time.sleep(0.5)
+
+    def project(self, *kinds, **extra):
+        apps = {"worker": {"name": "Worker", "command": sys.executable, "kind": "background",
+                           "args": f'"{HERE / "fixture_worker.py"}"'},
+                "window": {"name": "Editor", "command": sys.executable, "kind": "window",
+                           "args": f'"{HERE / "fixture_window.py"}" "{self.answer}" "{self.saved}"'}}
+        r = self.m.upsert({"name": "Test", "folder": str(self.dir), "apps": [apps[k] for k in kinds], **extra})
+        return self.m.get(r["id"])
+
+    def python(self, p):
+        table = corral.process_table()
+        return {i for i in p.pids() if table.get(i, (0, ""))[1].lower().startswith("python")}
+
+    def test_stop_takes_detached_children_too(self):
+        p = self.project("worker")
+        p.start()
+        self.assertTrue(wait(lambda: len(self.python(p)) >= 2), "the detached child escaped")
+        pids = self.python(p)
+        self.assertTrue(wait(lambda: "ready" in p.log_path(p.cfg["apps"][0]["id"]).read_text()))
+        p.stop()
+        self.assertTrue(wait(lambda: not p.job))
+        self.assertFalse(pids & set(corral.process_table()))
+
+    def test_stop_waits_for_the_save_box(self):
+        p = self.project("window", "worker")
+        p.start()
+        self.assertTrue(wait(lambda: corral.windows_of(p.pids())), "no window")
+        p.stop()
+        self.assertTrue(wait(lambda: p.closing and "Save?" in p.closing["waiting"]))
+        time.sleep(2)
+        self.assertTrue(p.job, "stopped without waiting for an answer")
+        self.answer.write_text("yes")
+        self.assertTrue(wait(lambda: not p.job, 40))
+        self.assertTrue(self.saved.exists(), "stopped before the work was saved")
+
+    def test_stop_can_be_cancelled_then_forced(self):
+        p = self.project("window")
+        p.start()
+        self.assertTrue(wait(lambda: corral.windows_of(p.pids())))
+        p.stop()
+        wait(lambda: p.closing["waiting"])
+        p.cancel()
+        self.assertTrue(wait(lambda: not p.closing))
+        self.assertTrue(p.job)
+        p.stop(force=True)
+        self.assertTrue(wait(lambda: not p.job))
+
+    def test_restart(self):
+        p = self.project("worker")
+        p.start()
+        old = self.python(p)
+        p.stop(restart=True)
+        self.assertTrue(wait(lambda: p.job and not p.closing and self.python(p) - old))
+
+    def test_recovers_projects_after_a_crash(self):
+        p = self.project("worker")
+        p.start()
+        wait(lambda: len(self.python(p)) >= 2)
+        self.m.save_state()
+        pids = self.python(p)
+        again = corral.manager = self.m = corral.Manager()
+        again.recover()
+        q = again.get(p.id)
+        self.assertEqual(self.python(q), pids)
+        q.stop()
+        self.assertTrue(wait(lambda: not q.job))
+        self.assertFalse(pids & set(corral.process_table()))
+
+    @unittest.skipIf(WINE, "Wine reports no per-process CPU time")
+    def test_cpu_reading_and_limit(self):
+        p = self.project("worker")
+        p.start()
+        wait(lambda: len(self.python(p)) >= 2)
+
+        def cpu(seconds=4):
+            p.sample(self.m.gpu)
+            time.sleep(seconds)
+            p.sample(self.m.gpu)
+            return p.history[-1]["cpu"]
+        cpu(1)
+        one_core = 100 / corral.NCPU
+        free = cpu()
+        self.assertGreater(free, one_core * 0.6)
+        p.cfg["cpu_limit"] = max(1, one_core / 5)
+        p.apply_limits()
+        self.assertIsNone(p.message)
+        time.sleep(1)
+        self.assertLess(cpu(), free * 0.5)
+        p.cfg["cpu_limit"] = None
+        p.apply_limits()
+        time.sleep(1)
+        self.assertGreater(cpu(), one_core * 0.6)
+
+    def test_adopts_a_program_that_is_already_open(self):
+        p = self.project("worker")
+        app = p.cfg["apps"][0]
+        out = subprocess.Popen([sys.executable, str(HERE / "fixture_worker.py")], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            corral.GENERIC, generic = set(), corral.GENERIC
+            wait(lambda: any(pp == out.pid for pp, _ in corral.process_table().values()))
+            p.adopt(app["id"], out.pid)
+            self.assertGreaterEqual(len(self.python(p)), 2)
+            p.stop()
+            self.assertIsNotNone(out.wait(15))
+        finally:
+            corral.GENERIC = generic
+            out.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()
